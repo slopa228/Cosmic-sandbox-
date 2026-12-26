@@ -1,0 +1,6 @@
+{
+  "name": "Cosmic Sandbox",
+  "description": "3D космическая песочница с планетами, инструментами воздействия, разрушением, восстановлением и симуляцией населения",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

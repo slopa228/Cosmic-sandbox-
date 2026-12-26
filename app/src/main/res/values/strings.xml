@@ -1,0 +1,25 @@
+<resources>
+    <string name="app_name">Cosmic Sandbox</string>
+    <string name="cd_back">Назад</string>
+    <string name="cd_close">Закрыть</string>
+    <string name="cd_settings">Настройки</string>
+    <string name="cd_pause">Пауза</string>
+    <string name="cd_play">Продолжить</string>
+    <string name="cd_menu">Меню</string>
+    <string name="cd_screenshot">Скриншот</string>
+    <string name="cd_hide_hud">Скрыть интерфейс</string>
+    <string name="cd_show_hud">Показать интерфейс</string>
+    <string name="cd_reset_camera">Сброс камеры</string>
+    <string name="cd_auto_rotate">Автовращение</string>
+    <string name="cd_prev_planet">Предыдущая планета</string>
+    <string name="cd_next_planet">Следующая планета</string>
+    <string name="cd_undo">Отменить действие</string>
+    <string name="cd_repair">Восстановить планету</string>
+    <string name="cd_reset">Полный сброс</string>
+    <string name="cd_collapse_left">Свернуть панель населения</string>
+    <string name="cd_collapse_right">Свернуть панель инструментов</string>
+    <string name="cd_add_population">Добавить население</string>
+    <string name="cd_save">Сохранить</string>
+    <string name="cd_load">Загрузить</string>
+    <string name="cd_random">Случайная генерация</string>
+</resources>
