@@ -6,12 +6,13 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import com.example.data.InteractionMode
 import com.example.data.ToolCatalog
+import com.example.data.ToolEffectMode
 import com.example.data.ToolId
 
 /**
  * Interactive 3D viewport with dedicated Camera vs Tool modes so players never accidentally
- * trigger weapons while rotating the planet. Supports 1-finger orbit, 2-finger pinch zoom,
- * double-tap quick zoom, and continuous hold tool fire.
+ * trigger weapons while rotating the planet. Continuous beam tools drive the GL renderer directly
+ * every frame for silky-smooth uninterrupted lasers that carve 3D dents and holes.
  */
 class CosmicGLSurfaceView(
     context: Context,
@@ -48,9 +49,9 @@ class CosmicGLSurfaceView(
         override fun run() {
             if (isHoldingTool && allowToolInteraction && interactionMode == InteractionMode.TOOL && holdEnabled) {
                 val tool = ToolCatalog.getById(selectedToolId)
-                if (tool.isContinuous) {
+                if (tool.isContinuous && tool.effectMode != ToolEffectMode.CONTINUOUS_BEAM) {
                     renderer.queueToolAction(selectedToolId, holdX, holdY, toolPower, toolSize, isHold = true)
-                    postDelayed(this, 85L)
+                    postDelayed(this, 65L)
                 }
             }
         }
@@ -83,24 +84,31 @@ class CosmicGLSurfaceView(
                     holdX = event.x
                     holdY = event.y
                     isHoldingTool = true
-                    if (now - lastToolFireMs > 90L) {
-                        renderer.queueToolAction(selectedToolId, holdX, holdY, toolPower, toolSize, isHold = false)
-                        lastToolFireMs = now
+                    val tool = ToolCatalog.getById(selectedToolId)
+                    if (tool.effectMode == ToolEffectMode.CONTINUOUS_BEAM) {
+                        renderer.setBeamHold(true, holdX, holdY, selectedToolId, toolPower, toolSize)
+                    } else {
+                        if (now - lastToolFireMs > 60L) {
+                            renderer.queueToolAction(selectedToolId, holdX, holdY, toolPower, toolSize, isHold = false)
+                            lastToolFireMs = now
+                        }
+                        removeCallbacks(holdRunnable)
+                        if (holdEnabled) postDelayed(holdRunnable, 95L)
                     }
-                    removeCallbacks(holdRunnable)
-                    if (holdEnabled) postDelayed(holdRunnable, 130L)
                 }
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
                 isMultiTouch = true
                 isHoldingTool = false
+                renderer.setBeamHold(false, holdX, holdY, selectedToolId, toolPower, toolSize)
                 removeCallbacks(holdRunnable)
             }
 
             MotionEvent.ACTION_MOVE -> {
                 if (pointerCount >= 2 || isMultiTouch || scaleDetector.isInProgress) {
                     isMultiTouch = true
+                    renderer.setBeamHold(false, holdX, holdY, selectedToolId, toolPower, toolSize)
                     return true
                 }
                 val dx = event.x - lastX
@@ -112,10 +120,14 @@ class CosmicGLSurfaceView(
                     holdX = event.x
                     holdY = event.y
                     val tool = ToolCatalog.getById(selectedToolId)
-                    val now = System.currentTimeMillis()
-                    if (tool.isContinuous && now - lastToolFireMs > 75L) {
-                        renderer.queueToolAction(selectedToolId, holdX, holdY, toolPower, toolSize, isHold = true)
-                        lastToolFireMs = now
+                    if (tool.effectMode == ToolEffectMode.CONTINUOUS_BEAM) {
+                        renderer.setBeamHold(true, holdX, holdY, selectedToolId, toolPower, toolSize)
+                    } else {
+                        val now = System.currentTimeMillis()
+                        if (tool.isContinuous && now - lastToolFireMs > 55L) {
+                            renderer.queueToolAction(selectedToolId, holdX, holdY, toolPower, toolSize, isHold = true)
+                            lastToolFireMs = now
+                        }
                     }
                 } else {
                     renderer.orbitBy(dx, dy)
@@ -125,6 +137,7 @@ class CosmicGLSurfaceView(
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 isHoldingTool = false
                 isMultiTouch = false
+                renderer.setBeamHold(false, holdX, holdY, selectedToolId, toolPower, toolSize)
                 removeCallbacks(holdRunnable)
             }
         }
@@ -132,6 +145,7 @@ class CosmicGLSurfaceView(
     }
 
     override fun onDetachedFromWindow() {
+        renderer.setBeamHold(false, holdX, holdY, selectedToolId, toolPower, toolSize)
         removeCallbacks(holdRunnable)
         super.onDetachedFromWindow()
     }

@@ -13,8 +13,6 @@ import com.example.data.PlanetDefinition
 import com.example.data.ToolCatalog
 import com.example.data.ToolEffectMode
 import com.example.data.ToolId
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.IntBuffer
 import javax.microedition.khronos.egl.EGLConfig
@@ -41,7 +39,7 @@ class CosmicRenderer(
     @Volatile var isPaused: Boolean = false
     @Volatile var timeScale: Float = 1.0f
     @Volatile var autoRotateOverride: Boolean? = null
-    @Volatile var viewOffsetX: Float = 0f // NDC-like world shift for menu/sandbox framing
+    @Volatile var viewOffsetX: Float = 0f
 
     // Camera spherical coordinates with smooth inertia
     @Volatile var camYaw: Float = 22f
@@ -73,6 +71,8 @@ class CosmicRenderer(
 
     // Shader programs
     private var planetProg = 0
+    private var coreProg = 0
+    private var beamProg = 0
     private var cloudProg = 0
     private var atmoProg = 0
     private var solidProg = 0
@@ -81,6 +81,7 @@ class CosmicRenderer(
 
     // Meshes
     private var sphereMesh: MeshBuffer? = null
+    private var coreMesh: MeshBuffer? = null
     private var ringMesh: MeshBuffer? = null
     private var shardMesh: MeshBuffer? = null
     private var currentSegments = 0
@@ -99,6 +100,43 @@ class CosmicRenderer(
     @Volatile private var pendingPlanetReload: PlanetDefinition? = null
     @Volatile private var pendingClearDamage = false
     @Volatile private var pendingScreenshot = false
+
+    // Live 3D surface dents & punch-through holes (local unit sphere directions + depth 0..1)
+    private val maxDents = CosmicShaders.MAX_DENTS
+    private val dentData = FloatArray(maxDents * 4) // xyz = dir, w = depth
+    private val dentRadii = FloatArray(maxDents)
+    private var dentCount = 0
+    private var dentWriteIndex = 0
+    private var anyHoleOpen = false
+
+    // Smooth continuous beam hold state (updated directly from touch thread for zero choppiness!)
+    @Volatile private var beamHeld = false
+    @Volatile private var beamTouchX = 0f
+    @Volatile private var beamTouchY = 0f
+    @Volatile private var beamToolId: ToolId = ToolId.COSMIC_LASER
+    @Volatile private var beamPower = 0.65f
+    @Volatile private var beamSize = 0.5f
+
+    private var beamAlpha = 0f
+    private var beamEndX = 0f
+    private var beamEndY = 0f
+    private var beamEndZ = 0f
+    private var beamR = 0.1f
+    private var beamG = 0.9f
+    private var beamB = 1.0f
+    private var beamHitActive = false
+    private var beamImpactAccum = 0f
+    private var beamPaintAccum = 0f
+    private val beamQuadPos = FloatArray(4 * 3)
+    private val beamQuadUv = floatArrayOf(0f, -1f, 0f, 1f, 1f, -1f, 1f, 1f)
+    private lateinit var beamQuadPosBuf: FloatBuffer
+    private lateinit var beamQuadUvBuf: FloatBuffer
+    private val flarePos = FloatArray(3)
+    private val flareCol = FloatArray(4)
+    private val flareSize = FloatArray(1)
+    private lateinit var flarePosBuf: FloatBuffer
+    private lateinit var flareColBuf: FloatBuffer
+    private lateinit var flareSizeBuf: FloatBuffer
 
     // Stars (static point cloud)
     private val starCount = 420
@@ -138,6 +176,7 @@ class CosmicRenderer(
         var toolId: ToolId = ToolId.SMALL_METEOR,
         var sx: Float = 0f, var sy: Float = 0f, var sz: Float = 0f,
         var tx: Float = 0f, var ty: Float = 0f, var tz: Float = 0f,
+        var lx: Float = 0f, var ly: Float = 0f, var lz: Float = 1f,
         var progress: Float = 0f,
         var duration: Float = 0.55f,
         var scale: Float = 0.1f,
@@ -160,18 +199,7 @@ class CosmicRenderer(
     private val ringLineCoords = FloatArray(48 * 3)
     private lateinit var ringLineBuf: FloatBuffer
 
-    // Active continuous beam / vortex visual
-    private var activeBeamTimer = 0f
-    private var beamEndX = 0f
-    private var beamEndY = 0f
-    private var beamEndZ = 0f
-    private var beamR = 0.1f
-    private var beamG = 0.9f
-    private var beamB = 1.0f
-    private val beamLineCoords = FloatArray(6)
-    private lateinit var beamLineBuf: FloatBuffer
-
-    // Queued tool actions from UI / touch thread
+    // Queued one-shot tool actions from UI / touch thread
     private data class QueuedTool(
         val toolId: ToolId,
         val screenX: Float,
@@ -196,7 +224,11 @@ class CosmicRenderer(
         pColBuf = GlGeometry.createFloatBuffer(pDrawCol)
         pSizeBuf = GlGeometry.createFloatBuffer(pDrawSize)
         ringLineBuf = GlGeometry.createFloatBuffer(ringLineCoords)
-        beamLineBuf = GlGeometry.createFloatBuffer(beamLineCoords)
+        beamQuadPosBuf = GlGeometry.createFloatBuffer(beamQuadPos)
+        beamQuadUvBuf = GlGeometry.createFloatBuffer(beamQuadUv)
+        flarePosBuf = GlGeometry.createFloatBuffer(flarePos)
+        flareColBuf = GlGeometry.createFloatBuffer(flareCol)
+        flareSizeBuf = GlGeometry.createFloatBuffer(flareSize)
     }
 
     private fun initStars() {
@@ -240,6 +272,15 @@ class CosmicRenderer(
             sDistOffset[i] = 0.08f + rng.nextFloat() * 0.45f
             sSpinOffset[i] = rng.nextFloat() * 360f
         }
+    }
+
+    fun setBeamHold(active: Boolean, screenX: Float, screenY: Float, toolId: ToolId, power: Float, size: Float) {
+        beamHeld = active
+        beamTouchX = screenX
+        beamTouchY = screenY
+        beamToolId = toolId
+        beamPower = power
+        beamSize = size
     }
 
     fun setPlanet(newPlanet: PlanetDefinition, clearDamage: Boolean = true) {
@@ -345,6 +386,8 @@ class CosmicRenderer(
         GLES20.glCullFace(GLES20.GL_BACK)
 
         planetProg = GlGeometry.compileProgram(CosmicShaders.PLANET_VERT, CosmicShaders.PLANET_FRAG)
+        coreProg = GlGeometry.compileProgram(CosmicShaders.SOLID_VERT, CosmicShaders.CORE_FRAG)
+        beamProg = GlGeometry.compileProgram(CosmicShaders.BEAM_VERT, CosmicShaders.BEAM_FRAG)
         cloudProg = GlGeometry.compileProgram(CosmicShaders.SIMPLE_TEX_VERT, CosmicShaders.CLOUD_FRAG)
         atmoProg = GlGeometry.compileProgram(CosmicShaders.ATMO_VERT, CosmicShaders.ATMO_FRAG)
         solidProg = GlGeometry.compileProgram(CosmicShaders.SOLID_VERT, CosmicShaders.SOLID_FRAG)
@@ -352,6 +395,7 @@ class CosmicRenderer(
         lineProg = GlGeometry.compileProgram(CosmicShaders.LINE_VERT, CosmicShaders.LINE_FRAG)
 
         rebuildGeometryIfNeeded()
+        coreMesh = GlGeometry.buildSphere(24, 24, 1f)
         shardMesh = GlGeometry.buildRockShard()
         ringMesh = GlGeometry.buildRing(1.32f, 2.25f, 64)
 
@@ -360,6 +404,7 @@ class CosmicRenderer(
         ringTexId = createTextureSlot()
         damageTexId = createTextureSlot()
 
+        clearAllDents()
         clearDamagePixels()
         uploadDamageTexture()
         uploadPlanetTextures(planet)
@@ -406,6 +451,7 @@ class CosmicRenderer(
         if (pendingClearDamage) {
             pendingClearDamage = false
             clearDamagePixels()
+            clearAllDents()
             damageDirty = true
         }
         if (damageDirty) {
@@ -424,19 +470,19 @@ class CosmicRenderer(
         camPitch += (targetPitch - camPitch) * smooth
         camDistance += (targetDistance - camDistance) * smooth
 
-        // Auto rotate planet
+        // Auto rotate planet (slow gently while drilling a hole with the beam so it stays on one spot!)
         val shouldAutoRotate = autoRotateOverride ?: settings.autoRotate
         if (!isPaused && settings.planetSpinEnabled) {
-            val baseSpin = planet.rotationSpeed * (if (shouldAutoRotate) 1f else 0.12f)
+            val holdSlowdown = if (beamHeld) 0.14f else 1f
+            val baseSpin = planet.rotationSpeed * (if (shouldAutoRotate) 1f else 0.12f) * holdSlowdown
             planetSpinDeg = (planetSpinDeg + baseSpin * settings.rotationSpeed * simDt) % 360f
-            cloudSpinDeg = (cloudSpinDeg + (baseSpin * 1.32f + 1.8f) * simDt) % 360f
+            cloudSpinDeg = (cloudSpinDeg + (baseSpin * 1.32f + 1.8f * holdSlowdown) * simDt) % 360f
         }
 
         if (globalDamage >= 0.97f && explosionTimer > 0f) {
             explosionTimer += simDt.coerceAtLeast(rawDt * 0.6f)
         }
         shakeIntensity *= 0.88f
-        if (activeBeamTimer > 0f) activeBeamTimer = (activeBeamTimer - rawDt).coerceAtLeast(0f)
 
         // Update camera matrix
         val pitchRad = Math.toRadians(camPitch.toDouble())
@@ -463,7 +509,10 @@ class CosmicRenderer(
         Matrix.scaleM(modelMatrix, 0, radius, radius, radius)
         Matrix.invertM(invModelMatrix, 0, modelMatrix, 0)
 
-        // Process queued tool inputs using current matrices
+        // Update live continuous beam EVERY frame for silky-smooth uninterrupted laser & dent boring!
+        updateContinuousBeam(rawDt)
+
+        // Process queued one-shot tool actions
         processToolQueue()
 
         // Update simulation effects
@@ -479,9 +528,14 @@ class CosmicRenderer(
             drawStars()
         }
 
-        // 2. Planet core (hidden or shrunk when completely shattered)
+        // 2. Molten Core & Planet Shell
         val shatteredFade = if (globalDamage >= 0.97f) (1f - explosionTimer * 0.65f).coerceIn(0f, 1f) else 1f
         if (shatteredFade > 0.05f) {
+            // Draw glowing inner molten core inside the planet whenever a dent punches a hole or core fissures appear!
+            if (anyHoleOpen || globalDamage > 0.35f) {
+                drawMoltenCore(radius * 0.44f * shatteredFade)
+            }
+
             if (shatteredFade < 0.99f) {
                 Matrix.setIdentityM(tmpMatrix, 0)
                 Matrix.rotateM(tmpMatrix, 0, planet.axialTiltDeg, 0f, 0f, 1f)
@@ -518,10 +572,10 @@ class CosmicRenderer(
         // 7. Projectiles
         drawProjectiles()
 
-        // 8. Shockwaves & active laser beam
+        // 8. Shockwaves & smooth continuous plasma beam ribbon
         drawShockwaves()
-        if (activeBeamTimer > 0f) {
-            drawActiveBeam()
+        if (beamAlpha > 0.02f && beamHitActive) {
+            drawSmoothBeam()
         }
 
         // 9. Particles
@@ -532,6 +586,139 @@ class CosmicRenderer(
             pendingScreenshot = false
             captureFrameBitmap()
         }
+    }
+
+    /**
+     * Smoothly updates the held beam every single rendered frame so it never blinks or stutters.
+     * Carves real 3D dents deeper and deeper into the sphere, punching a glowing hole straight through!
+     */
+    private fun updateContinuousBeam(dt: Float) {
+        if (beamHeld) {
+            val tool = ToolCatalog.getById(beamToolId)
+            val hit = rayCastPlanet(beamTouchX, beamTouchY, planet.radiusScale)
+            if (hit != null) {
+                beamR = ((tool.colorArgb shr 16) and 0xFF) / 255f
+                beamG = ((tool.colorArgb shr 8) and 0xFF) / 255f
+                beamB = (tool.colorArgb and 0xFF) / 255f
+                beamEndX = hit.wx
+                beamEndY = hit.wy
+                beamEndZ = hit.wz
+                beamHitActive = true
+                beamAlpha = (beamAlpha + dt * 14f).coerceAtMost(1f)
+
+                // Deepen a real 3D dent straight into the exact local point hit by the beam!
+                val powerMult = 0.55f + beamPower * 0.95f
+                val dentSpeed = when (tool.id) {
+                    ToolId.DESTRUCTION_RAY -> 0.95f
+                    ToolId.ENERGY_BEAM -> 0.68f
+                    ToolId.COSMIC_LASER -> 0.58f
+                    else -> 0.45f
+                } * powerMult
+                val rad = (0.14f + beamSize * 0.22f).coerceIn(0.11f, 0.42f)
+                val curDepth = carveDent(hit.lx, hit.ly, hit.lz, dentSpeed * dt, rad)
+
+                // Push beam endpoint slightly inward as the dent deepens into a hole!
+                val inward = (1f - curDepth * 0.34f).coerceIn(0.55f, 1f)
+                beamEndX *= inward
+                beamEndY *= inward
+                beamEndZ *= inward
+
+                // Paint scorch/lava continuously at a smooth rate
+                beamPaintAccum += dt
+                if (beamPaintAccum >= 0.045f) {
+                    beamPaintAccum = 0f
+                    paintSurface(tool.id, hit.u, hit.v, beamPower * 0.7f, beamSize)
+                    val sparkCount = if (curDepth > 0.6f) 4 else 2
+                    spawnBurst(beamEndX, beamEndY, beamEndZ, beamR, beamG, beamB, sparkCount, 0.9f)
+                    shakeIntensity = (shakeIntensity + 0.012f * beamPower).coerceAtMost(0.09f)
+                }
+
+                // Trigger simulation stats + audio on steady interval
+                beamImpactAccum += dt
+                if (beamImpactAccum >= 0.095f) {
+                    beamImpactAccum = 0f
+                    onToolImpact(tool.id, beamPower, beamSize)
+                }
+            } else {
+                beamAlpha = (beamAlpha - dt * 8f).coerceAtLeast(0f)
+            }
+        } else {
+            beamAlpha = (beamAlpha - dt * 6.5f).coerceAtLeast(0f)
+            if (beamAlpha <= 0.01f) beamHitActive = false
+            beamImpactAccum = 0.09f
+            beamPaintAccum = 0.04f
+        }
+    }
+
+    /** Deepens an existing dent close to (lx, ly, lz) or allocates a new slot; returns resulting depth. */
+    private fun carveDent(lx: Float, ly: Float, lz: Float, deltaDepth: Float, radius: Float): Float {
+        val len = sqrt(lx * lx + ly * ly + lz * lz).coerceAtLeast(0.0001f)
+        val nx = lx / len; val ny = ly / len; val nz = lz / len
+
+        var bestIdx = -1
+        var bestDist = radius * 0.68f
+        for (i in 0 until dentCount) {
+            val dx = dentData[i * 4] - nx
+            val dy = dentData[i * 4 + 1] - ny
+            val dz = dentData[i * 4 + 2] - nz
+            val d = sqrt(dx * dx + dy * dy + dz * dz)
+            if (d < bestDist) {
+                bestDist = d
+                bestIdx = i
+            }
+        }
+
+        if (bestIdx == -1) {
+            bestIdx = if (dentCount < maxDents) {
+                dentCount++
+                dentCount - 1
+            } else {
+                val idx = dentWriteIndex
+                dentWriteIndex = (dentWriteIndex + 1) % maxDents
+                idx
+            }
+            dentData[bestIdx * 4] = nx
+            dentData[bestIdx * 4 + 1] = ny
+            dentData[bestIdx * 4 + 2] = nz
+            dentData[bestIdx * 4 + 3] = 0f
+            dentRadii[bestIdx] = radius
+        } else {
+            // Smoothly blend radius toward active tool size
+            dentRadii[bestIdx] = dentRadii[bestIdx] + (radius - dentRadii[bestIdx]) * 0.12f
+        }
+
+        val nextDepth = (dentData[bestIdx * 4 + 3] + deltaDepth).coerceIn(0f, 1.0f)
+        dentData[bestIdx * 4 + 3] = nextDepth
+        if (nextDepth > 0.65f) {
+            anyHoleOpen = true
+        }
+        return nextDepth
+    }
+
+    /** Gradually fills/heals dents when using Restore Surface tool. */
+    private fun healDentsNear(lx: Float, ly: Float, lz: Float, healAmount: Float, radius: Float) {
+        val len = sqrt(lx * lx + ly * ly + lz * lz).coerceAtLeast(0.0001f)
+        val nx = lx / len; val ny = ly / len; val nz = lz / len
+        var stillOpen = false
+        for (i in 0 until dentCount) {
+            val dx = dentData[i * 4] - nx
+            val dy = dentData[i * 4 + 1] - ny
+            val dz = dentData[i * 4 + 2] - nz
+            val d = sqrt(dx * dx + dy * dy + dz * dz)
+            if (d < radius * 1.4f) {
+                dentData[i * 4 + 3] = (dentData[i * 4 + 3] - healAmount).coerceAtLeast(0f)
+            }
+            if (dentData[i * 4 + 3] > 0.65f) stillOpen = true
+        }
+        anyHoleOpen = stillOpen
+    }
+
+    private fun clearAllDents() {
+        dentData.fill(0f)
+        dentRadii.fill(0.2f)
+        dentCount = 0
+        dentWriteIndex = 0
+        anyHoleOpen = false
     }
 
     private fun drawStars() {
@@ -566,13 +753,45 @@ class CosmicRenderer(
         GLES20.glDepthMask(true)
     }
 
+    private fun drawMoltenCore(coreRadius: Float) {
+        val mesh = coreMesh ?: return
+        GLES20.glUseProgram(coreProg)
+        Matrix.setIdentityM(tmpMatrix, 0)
+        Matrix.rotateM(tmpMatrix, 0, elapsedTime * 18f, 0f, 1f, 0f)
+        Matrix.scaleM(tmpMatrix, 0, coreRadius, coreRadius, coreRadius)
+        Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, tmpMatrix, 0)
+
+        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(coreProg, "uMVP"), 1, false, mvpMatrix, 0)
+        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(coreProg, "uModel"), 1, false, tmpMatrix, 0)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(coreProg, "uTime"), elapsedTime)
+
+        val posLoc = GLES20.glGetAttribLocation(coreProg, "aPos")
+        val normLoc = GLES20.glGetAttribLocation(coreProg, "aNorm")
+        mesh.vertexBuffer.position(0); mesh.normalBuffer.position(0); mesh.indexBuffer.position(0)
+        GLES20.glEnableVertexAttribArray(posLoc)
+        GLES20.glEnableVertexAttribArray(normLoc)
+        GLES20.glVertexAttribPointer(posLoc, 3, GLES20.GL_FLOAT, false, 0, mesh.vertexBuffer)
+        GLES20.glVertexAttribPointer(normLoc, 3, GLES20.GL_FLOAT, false, 0, mesh.normalBuffer)
+        GLES20.glDrawElements(GLES20.GL_TRIANGLES, mesh.indexCount, GLES20.GL_UNSIGNED_SHORT, mesh.indexBuffer)
+        GLES20.glDisableVertexAttribArray(posLoc)
+        GLES20.glDisableVertexAttribArray(normLoc)
+    }
+
     private fun drawPlanet(matrix: FloatArray) {
         val mesh = sphereMesh ?: return
+        if (anyHoleOpen) {
+            // Show dark glowing interior walls when looking into a punched-through hole!
+            GLES20.glDisable(GLES20.GL_CULL_FACE)
+        }
         GLES20.glUseProgram(planetProg)
         Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, matrix, 0)
 
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(planetProg, "uMVP"), 1, false, mvpMatrix, 0)
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(planetProg, "uModel"), 1, false, matrix, 0)
+        GLES20.glUniform4fv(GLES20.glGetUniformLocation(planetProg, "uDents"), maxDents, dentData, 0)
+        GLES20.glUniform1fv(GLES20.glGetUniformLocation(planetProg, "uDentRad"), maxDents, dentRadii, 0)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(planetProg, "uDentCount"), dentCount)
+
         GLES20.glUniform3fv(GLES20.glGetUniformLocation(planetProg, "uLightDir"), 1, lightDir, 0)
         GLES20.glUniform3fv(GLES20.glGetUniformLocation(planetProg, "uCameraPos"), 1, cameraPos, 0)
 
@@ -604,6 +823,94 @@ class CosmicRenderer(
         GLES20.glUniform1i(GLES20.glGetUniformLocation(planetProg, "uDamageTex"), 1)
 
         drawTexturedLitMesh(planetProg, mesh)
+        if (anyHoleOpen) {
+            GLES20.glEnable(GLES20.GL_CULL_FACE)
+        }
+    }
+
+    private fun drawSmoothBeam() {
+        // Compute camera-facing billboard ribbon from cannon origin near camera corner straight to hit point
+        val ox = cameraPos[0] * 0.88f + 0.52f
+        val oy = cameraPos[1] * 0.88f - 0.32f
+        val oz = cameraPos[2] * 0.88f
+        val dx = beamEndX - ox
+        val dy = beamEndY - oy
+        val dz = beamEndZ - oz
+        val midX = (ox + beamEndX) * 0.5f
+        val midY = (oy + beamEndY) * 0.5f
+        val midZ = (oz + beamEndZ) * 0.5f
+        val vx = cameraPos[0] - midX
+        val vy = cameraPos[1] - midY
+        val vz = cameraPos[2] - midZ
+        // Side vector = cross(dir, viewDir)
+        var sx = dy * vz - dz * vy
+        var sy = dz * vx - dx * vz
+        var sz = dx * vy - dy * vx
+        val sLen = sqrt(sx * sx + sy * sy + sz * sz).coerceAtLeast(0.0001f)
+        val halfWidth = (0.048f + beamSize * 0.085f) * (0.94f + 0.06f * sin(elapsedTime * 28f))
+        sx = (sx / sLen) * halfWidth
+        sy = (sy / sLen) * halfWidth
+        sz = (sz / sLen) * halfWidth
+
+        beamQuadPos[0] = ox - sx; beamQuadPos[1] = oy - sy; beamQuadPos[2] = oz - sz
+        beamQuadPos[3] = ox + sx; beamQuadPos[4] = oy + sy; beamQuadPos[5] = oz + sz
+        beamQuadPos[6] = beamEndX - sx; beamQuadPos[7] = beamEndY - sy; beamQuadPos[8] = beamEndZ - sz
+        beamQuadPos[9] = beamEndX + sx; beamQuadPos[10] = beamEndY + sy; beamQuadPos[11] = beamEndZ + sz
+        beamQuadPosBuf.position(0); beamQuadPosBuf.put(beamQuadPos); beamQuadPosBuf.position(0)
+
+        GLES20.glUseProgram(beamProg)
+        GLES20.glDisable(GLES20.GL_CULL_FACE)
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE)
+        GLES20.glDepthMask(false)
+
+        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(beamProg, "uMVP"), 1, false, vpMatrix, 0)
+        GLES20.glUniform3f(GLES20.glGetUniformLocation(beamProg, "uColor"), beamR, beamG, beamB)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(beamProg, "uAlpha"), beamAlpha)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(beamProg, "uTime"), elapsedTime)
+
+        val posLoc = GLES20.glGetAttribLocation(beamProg, "aPos")
+        val texLoc = GLES20.glGetAttribLocation(beamProg, "aTex")
+        beamQuadUvBuf.position(0)
+        GLES20.glEnableVertexAttribArray(posLoc)
+        GLES20.glEnableVertexAttribArray(texLoc)
+        GLES20.glVertexAttribPointer(posLoc, 3, GLES20.GL_FLOAT, false, 0, beamQuadPosBuf)
+        GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 0, beamQuadUvBuf)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(posLoc)
+        GLES20.glDisableVertexAttribArray(texLoc)
+
+        // Bright glowing impact flare right where the beam contacts the surface / inside the hole
+        flarePos[0] = beamEndX; flarePos[1] = beamEndY; flarePos[2] = beamEndZ
+        flareCol[0] = (beamR + 0.5f).coerceAtMost(1f)
+        flareCol[1] = (beamG + 0.5f).coerceAtMost(1f)
+        flareCol[2] = (beamB + 0.5f).coerceAtMost(1f)
+        flareCol[3] = beamAlpha
+        flareSize[0] = 28f + beamSize * 20f
+        flarePosBuf.position(0); flarePosBuf.put(flarePos); flarePosBuf.position(0)
+        flareColBuf.position(0); flareColBuf.put(flareCol); flareColBuf.position(0)
+        flareSizeBuf.position(0); flareSizeBuf.put(flareSize); flareSizeBuf.position(0)
+
+        GLES20.glUseProgram(particleProg)
+        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(particleProg, "uMVP"), 1, false, vpMatrix, 0)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(particleProg, "uPointScale"), 12f)
+        val pPosLoc = GLES20.glGetAttribLocation(particleProg, "aPos")
+        val pColLoc = GLES20.glGetAttribLocation(particleProg, "aColor")
+        val pSzLoc = GLES20.glGetAttribLocation(particleProg, "aSize")
+        GLES20.glEnableVertexAttribArray(pPosLoc)
+        GLES20.glEnableVertexAttribArray(pColLoc)
+        GLES20.glEnableVertexAttribArray(pSzLoc)
+        GLES20.glVertexAttribPointer(pPosLoc, 3, GLES20.GL_FLOAT, false, 0, flarePosBuf)
+        GLES20.glVertexAttribPointer(pColLoc, 4, GLES20.GL_FLOAT, false, 0, flareColBuf)
+        GLES20.glVertexAttribPointer(pSzLoc, 1, GLES20.GL_FLOAT, false, 0, flareSizeBuf)
+        GLES20.glDrawArrays(GLES20.GL_POINTS, 0, 1)
+        GLES20.glDisableVertexAttribArray(pPosLoc)
+        GLES20.glDisableVertexAttribArray(pColLoc)
+        GLES20.glDisableVertexAttribArray(pSzLoc)
+
+        GLES20.glDepthMask(true)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glEnable(GLES20.GL_CULL_FACE)
     }
 
     private fun drawClouds(cloudRadius: Float) {
@@ -634,7 +941,7 @@ class CosmicRenderer(
         GLES20.glEnableVertexAttribArray(posLoc)
         GLES20.glEnableVertexAttribArray(texLoc)
         GLES20.glVertexAttribPointer(posLoc, 3, GLES20.GL_FLOAT, false, 0, mesh.vertexBuffer)
-        GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 0, mesh.texCoordBufSafe())
+        GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 0, mesh.texCoordBuffer)
         GLES20.glDrawElements(GLES20.GL_TRIANGLES, mesh.indexCount, GLES20.GL_UNSIGNED_SHORT, mesh.indexBuffer)
         GLES20.glDisableVertexAttribArray(posLoc)
         GLES20.glDisableVertexAttribArray(texLoc)
@@ -818,7 +1125,6 @@ class CosmicRenderer(
             if (!sw.active) continue
             val rad = sw.maxRadius * sw.progress
             val alpha = (1f - sw.progress).coerceIn(0f, 1f)
-            // Build orthonormal tangent basis around normal
             val ax = if (kotlin.math.abs(sw.ny) < 0.9f) 0f else 1f
             val ay = if (kotlin.math.abs(sw.ny) < 0.9f) 1f else 0f
             val az = 0f
@@ -848,39 +1154,6 @@ class CosmicRenderer(
             GLES20.glVertexAttribPointer(posLoc, 3, GLES20.GL_FLOAT, false, 0, ringLineBuf)
             GLES20.glDrawArrays(GLES20.GL_LINE_LOOP, 0, segs)
         }
-
-        GLES20.glDisableVertexAttribArray(posLoc)
-        GLES20.glDisable(GLES20.GL_BLEND)
-    }
-
-    private fun drawActiveBeam() {
-        GLES20.glUseProgram(lineProg)
-        GLES20.glEnable(GLES20.GL_BLEND)
-        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE)
-        val mvpLoc = GLES20.glGetUniformLocation(lineProg, "uMVP")
-        val colLoc = GLES20.glGetUniformLocation(lineProg, "uColor")
-        val posLoc = GLES20.glGetAttribLocation(lineProg, "aPos")
-
-        // Beam originates slightly offset from camera
-        beamLineCoords[0] = cameraPos[0] * 0.88f + 0.55f
-        beamLineCoords[1] = cameraPos[1] * 0.88f - 0.35f
-        beamLineCoords[2] = cameraPos[2] * 0.88f
-        beamLineCoords[3] = beamEndX
-        beamLineCoords[4] = beamEndY
-        beamLineCoords[5] = beamEndZ
-        beamLineBuf.position(0); beamLineBuf.put(beamLineCoords); beamLineBuf.position(0)
-
-        GLES20.glUniformMatrix4fv(mvpLoc, 1, false, vpMatrix, 0)
-        GLES20.glEnableVertexAttribArray(posLoc)
-        GLES20.glVertexAttribPointer(posLoc, 3, GLES20.GL_FLOAT, false, 0, beamLineBuf)
-
-        GLES20.glLineWidth(14f)
-        GLES20.glUniform4f(colLoc, beamR, beamG, beamB, 0.45f)
-        GLES20.glDrawArrays(GLES20.GL_LINES, 0, 2)
-
-        GLES20.glLineWidth(5f)
-        GLES20.glUniform4f(colLoc, 1f, 1f, 1f, 0.95f)
-        GLES20.glDrawArrays(GLES20.GL_LINES, 0, 2)
 
         GLES20.glDisableVertexAttribArray(posLoc)
         GLES20.glDisable(GLES20.GL_BLEND)
@@ -954,8 +1227,6 @@ class CosmicRenderer(
         GLES20.glDisableVertexAttribArray(texLoc)
     }
 
-    private fun MeshBuffer.texCoordBufSafe(): FloatBuffer = texCoordBuffer
-
     private fun processToolQueue() {
         while (true) {
             val item = synchronized(queueLock) {
@@ -980,20 +1251,20 @@ class CosmicRenderer(
 
             // Ray-cast screen point onto planet sphere
             val hit = rayCastPlanet(item.screenX, item.screenY, planet.radiusScale) ?: continue
-            val (wx, wy, wz, u, v) = hit
 
             when (tool.effectMode) {
                 ToolEffectMode.PROJECTILE -> {
                     val proj = projectiles.firstOrNull { !it.active } ?: projectiles[0]
                     val dist = planet.radiusScale * 3.1f
-                    val len = sqrt(wx * wx + wy * wy + wz * wz).coerceAtLeast(0.001f)
-                    val nx = wx / len; val ny = wy / len; val nz = wz / len
+                    val len = sqrt(hit.wx * hit.wx + hit.wy * hit.wy + hit.wz * hit.wz).coerceAtLeast(0.001f)
+                    val nx = hit.wx / len; val ny = hit.wy / len; val nz = hit.wz / len
                     proj.active = true
                     proj.toolId = tool.id
                     proj.sx = nx * dist + (rng.nextFloat() - 0.5f) * 1.4f
                     proj.sy = ny * dist + (rng.nextFloat() - 0.5f) * 1.4f
                     proj.sz = nz * dist + (rng.nextFloat() - 0.5f) * 1.4f
-                    proj.tx = wx; proj.ty = wy; proj.tz = wz
+                    proj.tx = hit.wx; proj.ty = hit.wy; proj.tz = hit.wz
+                    proj.lx = hit.lx; proj.ly = hit.ly; proj.lz = hit.lz
                     proj.progress = 0f
                     proj.duration = if (tool.id == ToolId.SMALL_METEOR) 0.34f else 0.52f
                     proj.scale = when (tool.id) {
@@ -1003,40 +1274,48 @@ class CosmicRenderer(
                         else -> 0.10f + item.size * 0.10f
                     }
                     proj.r = r; proj.g = g; proj.b = b
-                    proj.hitU = u; proj.hitV = v
+                    proj.hitU = hit.u; proj.hitV = hit.v
                     proj.power = item.power; proj.size = item.size
                 }
 
                 ToolEffectMode.CONTINUOUS_BEAM -> {
-                    activeBeamTimer = 0.18f
-                    beamEndX = wx; beamEndY = wy; beamEndZ = wz
-                    beamR = r; beamG = g; beamB = b
-                    paintSurface(tool.id, u, v, item.power, item.size)
-                    spawnBurst(wx, wy, wz, r, g, b, (6 + item.size * 8).toInt(), 0.7f)
-                    shakeIntensity = (shakeIntensity + 0.025f * item.power).coerceAtMost(0.14f)
-                    onToolImpact(item.toolId, item.power, item.size)
+                    // Handled seamlessly every frame in updateContinuousBeam()!
+                    Unit
                 }
 
                 ToolEffectMode.SHOCKWAVE -> {
-                    val len = sqrt(wx * wx + wy * wy + wz * wz).coerceAtLeast(0.001f)
-                    spawnShockwave(wx, wy, wz, wx / len, wy / len, wz / len, r, g, b, 0.55f + item.size * 1.15f)
-                    paintSurface(tool.id, u, v, item.power, item.size)
-                    spawnBurst(wx, wy, wz, r, g, b, (18 + item.size * 18).toInt(), 1.25f)
+                    val len = sqrt(hit.wx * hit.wx + hit.wy * hit.wy + hit.wz * hit.wz).coerceAtLeast(0.001f)
+                    spawnShockwave(hit.wx, hit.wy, hit.wz, hit.wx / len, hit.wy / len, hit.wz / len, r, g, b, 0.55f + item.size * 1.15f)
+                    carveDent(hit.lx, hit.ly, hit.lz, 0.34f * (0.6f + item.power * 0.8f), 0.24f + item.size * 0.24f)
+                    paintSurface(tool.id, hit.u, hit.v, item.power, item.size)
+                    spawnBurst(hit.wx, hit.wy, hit.wz, r, g, b, (18 + item.size * 18).toInt(), 1.25f)
                     shakeIntensity = (shakeIntensity + 0.09f * item.power).coerceAtMost(0.22f)
                     onToolImpact(item.toolId, item.power, item.size)
                 }
 
                 ToolEffectMode.VORTEX_ORB -> {
-                    paintSurface(tool.id, u, v, item.power, item.size)
-                    val len = sqrt(wx * wx + wy * wy + wz * wz).coerceAtLeast(0.001f)
-                    spawnShockwave(wx * 1.04f, wy * 1.04f, wz * 1.04f, wx / len, wy / len, wz / len, r, g, b, 0.35f + item.size * 0.65f)
-                    spawnBurst(wx, wy, wz, r, g, b, 10, 0.9f)
+                    paintSurface(tool.id, hit.u, hit.v, item.power, item.size)
+                    if (tool.id == ToolId.GRAVITY_ANOMALY || tool.id == ToolId.ENERGY_VORTEX) {
+                        carveDent(hit.lx, hit.ly, hit.lz, 0.09f * (0.5f + item.power), 0.18f + item.size * 0.2f)
+                    }
+                    val len = sqrt(hit.wx * hit.wx + hit.wy * hit.wy + hit.wz * hit.wz).coerceAtLeast(0.001f)
+                    spawnShockwave(hit.wx * 1.04f, hit.wy * 1.04f, hit.wz * 1.04f, hit.wx / len, hit.wy / len, hit.wz / len, r, g, b, 0.35f + item.size * 0.65f)
+                    spawnBurst(hit.wx, hit.wy, hit.wz, r, g, b, 10, 0.9f)
                     onToolImpact(item.toolId, item.power, item.size)
                 }
 
                 ToolEffectMode.SURFACE_BRUSH -> {
-                    paintSurface(tool.id, u, v, item.power, item.size)
-                    spawnBurst(wx, wy, wz, r, g, b, 7, 0.55f)
+                    paintSurface(tool.id, hit.u, hit.v, item.power, item.size)
+                    when (tool.id) {
+                        ToolId.CREATE_CRATERS, ToolId.CREATE_CRACKS, ToolId.ALTER_SURFACE, ToolId.VOLCANIC_ACTIVITY -> {
+                            carveDent(hit.lx, hit.ly, hit.lz, 0.14f * (0.5f + item.power), 0.16f + item.size * 0.22f)
+                        }
+                        ToolId.RESTORE_SURFACE -> {
+                            healDentsNear(hit.lx, hit.ly, hit.lz, 0.28f * (0.6f + item.power), 0.26f + item.size * 0.25f)
+                        }
+                        else -> Unit
+                    }
+                    spawnBurst(hit.wx, hit.wy, hit.wz, r, g, b, 7, 0.55f)
                     onToolImpact(item.toolId, item.power, item.size)
                 }
 
@@ -1052,7 +1331,6 @@ class CosmicRenderer(
             val px = p.sx + (p.tx - p.sx) * p.progress
             val py = p.sy + (p.ty - p.sy) * p.progress
             val pz = p.sz + (p.tz - p.sz) * p.progress
-            // Tail trail particle
             spawnParticle(
                 px, py, pz,
                 (rng.nextFloat() - 0.5f) * 0.2f,
@@ -1065,6 +1343,14 @@ class CosmicRenderer(
                 val len = sqrt(p.tx * p.tx + p.ty * p.ty + p.tz * p.tz).coerceAtLeast(0.001f)
                 spawnShockwave(p.tx, p.ty, p.tz, p.tx / len, p.ty / len, p.tz / len, p.r, p.g, p.b, 0.45f + p.scale * 4.5f)
                 spawnBurst(p.tx, p.ty, p.tz, p.r, p.g, p.b, (18 + p.scale * 110).toInt().coerceAtMost(42), 1.4f)
+                val dentAmount = when (p.toolId) {
+                    ToolId.SMALL_METEOR -> 0.22f
+                    ToolId.LARGE_METEOR -> 0.42f
+                    ToolId.ASTEROID -> 0.68f
+                    ToolId.FANTASY_OBJECT -> 0.56f
+                    else -> 0.28f
+                } * (0.55f + p.power * 0.7f)
+                carveDent(p.lx, p.ly, p.lz, dentAmount, (0.16f + p.size * 0.24f).coerceIn(0.14f, 0.44f))
                 paintSurface(p.toolId, p.hitU, p.hitV, p.power, p.size)
                 shakeIntensity = (shakeIntensity + 0.08f + p.scale * 0.6f).coerceAtMost(0.24f)
                 onToolImpact(p.toolId, p.power, p.size)
@@ -1150,7 +1436,6 @@ class CosmicRenderer(
         }
     }
 
-    /** Paints live craters, glowing magma cracks, frost, flood water, or repairs into damagePixels. */
     private fun paintSurface(toolId: ToolId, u: Float, v: Float, power: Float, size: Float) {
         val cx = (u * dmgW).toInt().coerceIn(0, dmgW - 1)
         val cy = (v * dmgH).toInt().coerceIn(0, dmgH - 1)
@@ -1200,11 +1485,9 @@ class CosmicRenderer(
                         water = (water - (falloff * 150f).toInt()).coerceIn(0, 255)
                     }
                     ToolId.CHANGE_ATMOSPHERE, ToolId.RESTORE_ATMOSPHERE -> {
-                        // Subtle clearing swirl
                         frost = (frost - (falloff * 30f).toInt()).coerceIn(0, 255)
                     }
                     else -> {
-                        // Crater / beam / meteor / explosion: dark rim + glowing hot center
                         scorch = (scorch + (falloff * 170f).toInt()).coerceIn(0, 255)
                         val centerGlow = if (dist < 0.55f) (1f - dist / 0.55f) * strength else 0f
                         lava = (lava + (centerGlow * 210f).toInt()).coerceIn(0, 255)
@@ -1268,7 +1551,11 @@ class CosmicRenderer(
         return ids[0]
     }
 
-    private data class HitResult(val wx: Float, val wy: Float, val wz: Float, val u: Float, val v: Float)
+    private data class HitResult(
+        val wx: Float, val wy: Float, val wz: Float,
+        val lx: Float, val ly: Float, val lz: Float,
+        val u: Float, val v: Float
+    )
 
     private fun rayCastPlanet(screenX: Float, screenY: Float, radius: Float): HitResult? {
         val invVP = FloatArray(16)
@@ -1293,7 +1580,7 @@ class CosmicRenderer(
         val localPt = FloatArray(4)
         Matrix.multiplyMV(localPt, 0, invModelMatrix, 0, worldPt, 0)
         val (u, v) = GlGeometry.spherePointToUv(localPt[0], localPt[1], localPt[2])
-        return HitResult(wx, wy, wz, u, v)
+        return HitResult(wx, wy, wz, localPt[0], localPt[1], localPt[2], u, v)
     }
 
     private fun captureFrameBitmap() {
@@ -1308,7 +1595,6 @@ class CosmicRenderer(
             val dstRow = y * w
             for (x in 0 until w) {
                 val p = raw[srcRow + x]
-                // ABGR -> ARGB
                 val r = p and 0xFF
                 val g = (p shr 8) and 0xFF
                 val b = (p shr 16) and 0xFF

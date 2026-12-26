@@ -2,22 +2,71 @@ package com.example.engine
 
 object CosmicShaders {
 
+    const val MAX_DENTS = 20
+
     const val PLANET_VERT = """
+        const int MAX_DENTS = 20;
         uniform mat4 uMVP;
         uniform mat4 uModel;
+        uniform vec4 uDents[MAX_DENTS];
+        uniform float uDentRad[MAX_DENTS];
+        uniform int uDentCount;
         attribute vec3 aPos;
         attribute vec3 aNorm;
         attribute vec2 aTex;
         varying vec3 vNormal;
         varying vec3 vWorldPos;
         varying vec2 vTex;
+        varying float vDentDepth;
+        varying float vDentRim;
+
         void main() {
-            vec4 world = uModel * vec4(aPos, 1.0);
+            vec3 dir = normalize(aPos);
+            float totalDent = 0.0;
+            float maxRim = 0.0;
+            float radialDisp = 0.0;
+            vec3 normalOffset = vec3(0.0);
+
+            for (int i = 0; i < MAX_DENTS; i++) {
+                vec4 d = uDents[i];
+                float depth = d.w;
+                if (depth > 0.005) {
+                    float rad = max(uDentRad[i], 0.06);
+                    vec3 diff = dir - d.xyz;
+                    float dist = length(diff);
+                    if (dist < rad * 1.25) {
+                        float u = dist / rad;
+                        if (u < 1.0) {
+                            float bowl = (1.0 - u * u);
+                            bowl = bowl * bowl;
+                            float carve = bowl * depth * 0.56;
+                            radialDisp -= carve;
+                            totalDent = max(totalDent, bowl * depth);
+                            vec3 tangent = normalize(diff + vec3(0.0001));
+                            normalOffset -= tangent * (u * (1.0 - u) * depth * 1.85);
+                            if (u > 0.62) {
+                                maxRim = max(maxRim, smoothstep(0.62, 0.92, u) * depth);
+                            }
+                        } else {
+                            float lip = 1.0 - smoothstep(1.0, 1.25, u);
+                            float ridge = lip * lip * depth * 0.055;
+                            radialDisp += ridge;
+                            maxRim = max(maxRim, lip * depth * 0.72);
+                        }
+                    }
+                }
+            }
+
+            float scale = max(0.36, 1.0 + radialDisp);
+            vec3 displaced = aPos * scale;
+            vec4 world = uModel * vec4(displaced, 1.0);
             vWorldPos = world.xyz;
-            vec3 nWorld = (uModel * vec4(aNorm, 0.0)).xyz;
-            vNormal = normalize(nWorld);
+            vec3 localN = normalize(aNorm + normalOffset);
+            vNormal = normalize((uModel * vec4(localN, 0.0)).xyz);
             vTex = aTex;
-            gl_Position = uMVP * vec4(aPos, 1.0);
+            vDentDepth = clamp(totalDent, 0.0, 1.0);
+            vDentRim = clamp(maxRim, 0.0, 1.0);
+            gl_Position = uMVP * vec4(displaced, 1.0);
         }
     """
 
@@ -28,6 +77,8 @@ object CosmicShaders {
      *   G = incandescent molten lava cracks & heat glow
      *   B = creeping frost/ice freeze coverage
      *   A = liquid ocean expansion coverage
+     * Plus true 3D dent darkening, glowing molten rim, and open punch-through HOLE
+     * when vDentDepth exceeds the hole threshold!
      */
     const val PLANET_FRAG = """
         precision mediump float;
@@ -44,11 +95,21 @@ object CosmicShaders {
         varying vec3 vNormal;
         varying vec3 vWorldPos;
         varying vec2 vTex;
+        varying float vDentDepth;
+        varying float vDentRim;
 
         void main() {
+            // Punch an actual open hole into the planet once a dent gets deep enough!
+            if (vDentDepth > 0.67) {
+                discard;
+            }
+
             vec3 N = normalize(vNormal);
             vec3 V = normalize(uCameraPos - vWorldPos);
             vec3 L = normalize(uLightDir);
+            if (!gl_FrontFacing) {
+                N = -N;
+            }
 
             vec4 baseSample = texture2D(uBaseTex, vTex);
             vec4 dmg = texture2D(uDamageTex, vTex);
@@ -71,23 +132,35 @@ object CosmicShaders {
                 albedo = mix(albedo, iceCol, clamp(frost * 1.2, 0.0, 0.92));
             }
 
-            // Scorch / crater darkening
-            albedo = mix(albedo, albedo * 0.22 + vec3(0.06, 0.04, 0.04), clamp(scorch * 0.95, 0.0, 0.92));
+            // Scorch / crater darkening + dent cavity darkening
+            float cavity = clamp(scorch * 0.95 + vDentDepth * 1.15, 0.0, 0.96);
+            albedo = mix(albedo, albedo * 0.16 + vec3(0.05, 0.03, 0.03), cavity);
+
+            // Inner wall of a breached planet crust looks like dark glowing rock
+            if (!gl_FrontFacing) {
+                albedo = vec3(0.28, 0.09, 0.04);
+            }
 
             // Lighting
             float ndl = max(dot(N, L), 0.0);
+            float ao = 1.0 - clamp(vDentDepth * 0.62, 0.0, 0.62);
             float ambient = mix(0.22, 0.95, uIsEmissive);
-            vec3 lit = albedo * (ambient + ndl * (1.0 - uIsEmissive * 0.72));
+            vec3 lit = albedo * (ambient + ndl * (1.0 - uIsEmissive * 0.72)) * ao;
 
             // Specular glint on oceans / ice
             vec3 H = normalize(L + V);
             float specPower = mix(22.0, 54.0, clamp(water + frost, 0.0, 1.0));
             float specMask = clamp(water * 0.9 + frost * 0.5 + max(0.0, baseSample.b - baseSample.r - 0.12) * 1.8, 0.0, 1.0);
-            float spec = pow(max(dot(N, H), 0.0), specPower) * ndl * specMask * (1.0 - scorch) * (1.0 - uIsEmissive);
+            float spec = pow(max(dot(N, H), 0.0), specPower) * ndl * specMask * (1.0 - cavity) * (1.0 - uIsEmissive);
             lit += vec3(0.85, 0.95, 1.0) * spec * 0.6;
 
-            // Molten cracks & global core glow during high destruction stages
-            float pulse = 0.82 + 0.18 * sin(uTime * 4.5 + vTex.x * 28.0 + vTex.y * 18.0);
+            // Molten glow inside deep dents and right along the breached hole lip!
+            float pulse = 0.85 + 0.15 * sin(uTime * 5.0 + vTex.x * 28.0 + vTex.y * 18.0);
+            float holeEdge = smoothstep(0.42, 0.67, vDentDepth);
+            vec3 rimGlow = mix(vec3(1.0, 0.28, 0.04), vec3(1.0, 0.92, 0.45), holeEdge) * pulse;
+            lit += rimGlow * (holeEdge * 1.85 + vDentRim * 0.35 * (0.4 + uBloom * 0.5));
+
+            // Molten cracks from surface painting
             vec3 magmaColor = mix(vec3(1.0, 0.24, 0.04), vec3(1.0, 0.88, 0.35), clamp(lava * 1.25, 0.0, 1.0)) * pulse;
             lit += magmaColor * lava * (1.1 + uBloom * 0.45);
 
@@ -98,7 +171,7 @@ object CosmicShaders {
 
             // Atmospheric Fresnel rim glow
             float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.8);
-            lit += uAtmoColor * fresnel * uAtmoStrength * (0.55 + ndl * 0.55 + uBloom * 0.3);
+            lit += uAtmoColor * fresnel * uAtmoStrength * (0.55 + ndl * 0.55 + uBloom * 0.3) * (1.0 - holeEdge * 0.6);
 
             // Subtle emissive boost for Sun
             if (uIsEmissive > 0.5) {
@@ -106,6 +179,51 @@ object CosmicShaders {
             }
 
             gl_FragColor = vec4(lit, 1.0);
+        }
+    """
+
+    /** Glowing molten inner core revealed straight through punched-through holes. */
+    const val CORE_FRAG = """
+        precision mediump float;
+        uniform float uTime;
+        varying vec3 vNormal;
+        void main() {
+            vec3 n = normalize(vNormal);
+            float swirl = sin(n.x * 12.0 + uTime * 2.2) * cos(n.y * 10.0 - uTime * 1.8) + sin(n.z * 14.0 + uTime * 2.6);
+            float t = clamp(0.5 + 0.32 * swirl, 0.0, 1.0);
+            vec3 col = mix(vec3(1.0, 0.22, 0.02), vec3(1.0, 0.92, 0.48), t);
+            gl_FragColor = vec4(col, 1.0);
+        }
+    """
+
+    /** Smooth continuous billboarded laser/plasma beam ribbon shader (zero choppy line flicker). */
+    const val BEAM_VERT = """
+        uniform mat4 uMVP;
+        attribute vec3 aPos;
+        attribute vec2 aTex;
+        varying vec2 vTex;
+        void main() {
+            vTex = aTex;
+            gl_Position = uMVP * vec4(aPos, 1.0);
+        }
+    """
+
+    const val BEAM_FRAG = """
+        precision mediump float;
+        uniform vec3 uColor;
+        uniform float uAlpha;
+        uniform float uTime;
+        varying vec2 vTex;
+        void main() {
+            // vTex.y in [-1, 1] across beam width, vTex.x in [0, 1] along beam length
+            float dist = abs(vTex.y);
+            float flow = 0.88 + 0.12 * sin(vTex.x * 28.0 - uTime * 26.0);
+            float core = exp(-dist * dist * 22.0);
+            float halo = exp(-dist * dist * 3.8) * 0.72;
+            vec3 col = mix(uColor, vec3(1.0, 1.0, 1.0), core * 0.92) * flow;
+            float endFade = smoothstep(0.0, 0.05, vTex.x);
+            float a = clamp((core + halo) * uAlpha * endFade, 0.0, 1.0);
+            gl_FragColor = vec4(col, a);
         }
     """
 
